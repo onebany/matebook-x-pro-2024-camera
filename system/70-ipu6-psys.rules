@@ -1,0 +1,2 @@
+# Intel IPU6 processing system node (out-of-tree ipu6-drivers DKMS), used by CamHAL.
+KERNEL=="ipu-psys0", GROUP="video", MODE="0660"

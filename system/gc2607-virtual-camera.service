@@ -1,0 +1,25 @@
+[Unit]
+Description=GC2607 on-demand virtual camera (/dev/video60)
+After=systemd-modules-load.service systemd-tmpfiles-setup.service
+# A broken camera must never loop: 5 attempts per 5 min, then stay down.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Environment=GC2607_VCAM_DEVICE=/dev/video60
+Environment=GC2607_VCAM_IDLE_SEC=3
+Environment=LD_LIBRARY_PATH=/opt/gc2607-ipu6/lib:/opt/gc2607-ipu6/lib/libcamhal/plugins
+Environment=GST_PLUGIN_PATH=/opt/gc2607-ipu6/lib/gstreamer-1.0
+Environment=GST_REGISTRY=/opt/gc2607-ipu6/gstreamer-registry.bin
+ExecStartPre=/sbin/modprobe v4l2loopback
+ExecStart=/usr/local/bin/gc2607-virtual-camera
+Restart=on-failure
+RestartSec=10
+# Intel CamHAL logs "SetControl ... Invalid argument" for every frame (the
+# gc2607 driver lacks exposure/gain controls; capture is unaffected). Keep that
+# flood out of the journal: ~1000 lines per 10 min otherwise.
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target

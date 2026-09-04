@@ -1,0 +1,6 @@
+# GC2607 virtual camera
+# 1. Raw Intel IPU6 nodes belong to the root-owned camera service; user apps
+#    must not grab /dev/video0.
+# 2. The loopback is world-accessible for PipeWire and direct V4L2 clients.
+SUBSYSTEM=="video4linux", ENV{ID_V4L_PRODUCT}=="ipu6", GROUP="root", MODE="0600"
+KERNEL=="video60", SUBSYSTEM=="video4linux", GROUP="video", MODE="0666", TAG+="uaccess"
