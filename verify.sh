@@ -21,6 +21,12 @@ echo "service"
 systemctl is-active -q gc2607-virtual-camera && ok "gc2607-virtual-camera active, restarts: $(systemctl show -p NRestarts --value gc2607-virtual-camera)" \
     || fail "service not active (journalctl -u gc2607-virtual-camera -b)"
 [[ -c /dev/video60 ]] && ok "/dev/video60 $(stat -c '%U:%G %a' /dev/video60)" || fail "/dev/video60 missing"
+raw_open=0
+for n in /sys/class/video4linux/video*; do
+    [[ "$(cat "$n/name" 2>/dev/null)" == "Intel IPU6"* && -r "/dev/${n##*/}" ]] && raw_open=$((raw_open + 1))
+done
+(( raw_open == 0 )) && ok "raw IPU6 nodes not accessible to $USER" \
+    || fail "$raw_open raw IPU6 nodes accessible to $USER: apps can grab them and block CamHAL (72-gc2607 udev rule; reboot)"
 
 echo "PipeWire"
 if wpctl status 2>/dev/null | grep -q 'GC2607 Virtual Camera'; then
@@ -29,17 +35,30 @@ else
     fail "no GC2607 node in PipeWire (systemctl --user restart wireplumber)"
 fi
 
-if [[ "${1:-}" == "--live" ]]; then
-    echo "live capture (150 frames via pipewiresrc; LED should light)"
-    node="$(pw-dump 2>/dev/null | python3 -c '
+find_node() {
+    pw-dump 2>/dev/null | python3 -c '
 import json,sys
 for o in json.load(sys.stdin):
     p = o.get("info", {}).get("props", {}) if o["type"].endswith("Node") else {}
     if "GC2607" in p.get("node.description", "") + p.get("node.nick", ""):
-        print(o["id"]); break')"
+        print(o["id"]); break'
+}
+
+if [[ "${1:-}" == "--live" ]]; then
+    echo "live capture (150 frames via pipewiresrc; LED should light)"
     out="$(mktemp -d)"
-    if [[ -n "$node" ]] && timeout 30 gst-launch-1.0 -q pipewiresrc path="$node" num-buffers=150 \
-            ! video/x-raw ! multifilesink location="$out/f%03d.raw" 2>/dev/null; then
+    captured=0
+    # Two attempts: right after a service (re)start the PipeWire node is
+    # re-created (udev change event) and the first id can be stale.
+    for _ in 1 2; do
+        node="$(find_node)"
+        if [[ -n "$node" ]] && timeout 30 gst-launch-1.0 -q pipewiresrc path="$node" num-buffers=150 \
+                ! video/x-raw ! multifilesink location="$out/f%03d.raw" 2>/dev/null; then
+            captured=1; break
+        fi
+        sleep 3
+    done
+    if (( captured )); then
         distinct="$(md5sum "$out"/f1*.raw | awk '{print $1}' | sort -u | wc -l)"
         (( distinct > 10 )) && ok "live frames: $distinct distinct of last 50" || fail "frames identical: sensor never started"
     else

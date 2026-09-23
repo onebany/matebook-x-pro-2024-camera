@@ -60,7 +60,7 @@ dkms_reinstall() { # name version srcdir
 stage_packages() {
     log "Packages"
     apt-get install -y --no-install-recommends \
-        git rsync build-essential dkms "linux-headers-$(uname -r)" \
+        git rsync acl build-essential dkms "linux-headers-$(uname -r)" \
         cmake ninja-build pkg-config automake autoconf libtool \
         v4l-utils v4l2loopback-dkms \
         libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
@@ -141,14 +141,15 @@ stage_hal() {
 stage_service() {
     log "Virtual camera service + system config"
     install -m644 "$HERE/system/gc2607-v4l2loopback.conf"       /etc/modprobe.d/
-    install -m644 "$HERE/system/70-gc2607-virtual-camera.rules" /etc/udev/rules.d/
+    install -m644 "$HERE/system/72-gc2607-virtual-camera.rules" /etc/udev/rules.d/
     install -m644 "$HERE/system/gc2607-camera.conf"             /etc/tmpfiles.d/
     install -Dm644 "$HERE/system/50-gc2607-virtual-camera.conf" \
         /etc/wireplumber/wireplumber.conf.d/50-gc2607-virtual-camera.conf
     install -m755 "$HERE/gc2607-virtual-camera.py" /usr/local/bin/gc2607-virtual-camera
     install -m644 "$HERE/system/gc2607-virtual-camera.service" /etc/systemd/system/
 
-    # Leftovers from the previous hand-rolled setup.
+    # Leftovers from earlier versions and the previous hand-rolled setup.
+    rm -f /etc/udev/rules.d/70-gc2607-virtual-camera.rules
     rm -rf /etc/systemd/system/gc2607-virtual-camera.service.d
     rm -f /usr/local/bin/gc2607-reload-wireplumber.sh /usr/local/bin/gc2607-free-raw-camera.sh \
           /usr/share/wireplumber/wireplumber.conf.d/50-gc2607-virtual-camera.conf
@@ -158,7 +159,11 @@ stage_service() {
 
     systemd-tmpfiles --create /etc/tmpfiles.d/gc2607-camera.conf
     udevadm control --reload
-    udevadm trigger --subsystem-match=video4linux --subsystem-match=misc
+    udevadm trigger --settle --subsystem-match=video4linux --subsystem-match=misc
+    # Dropping the uaccess tag stops new ACLs; revoke the ones already granted.
+    for n in /sys/class/video4linux/video*; do
+        [[ "$(cat "$n/name")" == "Intel IPU6"* ]] && setfacl -b "/dev/${n##*/}"
+    done
     systemctl daemon-reload
     systemctl enable -q gc2607-virtual-camera
     systemctl restart gc2607-virtual-camera

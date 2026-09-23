@@ -32,7 +32,8 @@ appsrc ──► v4l2sink /dev/video60          (always attached → PipeWire no
 - watches `/dev/video60` with **inotify**; on open/close it scans `/proc/*/fd`
   for other holders and switches feeders. No polling while idle.
 - on a camera pipeline **error** it drops back to splash and retries after 2 s
-  (previously an error left a black frozen picture until the app reopened).
+  (previously an error left a black frozen picture until the app reopened),
+  and logs which process holds a raw IPU6 node if that is the cause.
 - after the first frame it fires `udevadm trigger --action=change` on the
   loopback so WirePlumber re-probes the node (fixes "no camera" after boot
   when WirePlumber enumerated before the producer attached). No WirePlumber
@@ -45,12 +46,26 @@ camera), tmpfiles for CamHAL's cache, dracut drop-in that puts the IPU6
 firmware into the initramfs (without it `intel-ipu6` probes before `/lib/firmware`
 is mounted and stays dead for the session).
 
+The udev rule also drops the `uaccess` tag from the raw IPU6 nodes. Without
+that, logind grants the desktop user an ACL on all 48 of them regardless of
+`MODE`; a browser in a video call (Chromium does its own V4L2 enumeration)
+then opens `/dev/video0`, claims its buffer queue, and CamHAL fails with
+`VIDIOC_REQBUFS ... Device or resource busy` — a black picture in the call.
+
+Known upstream gap: CamHAL writes `V4L2_CID_DIGITAL_GAIN` on every frame and
+the gc2607 driver does not implement it, so CamHAL logs
+`SetControl ... Invalid argument` 30 times a second. Capture is unaffected; the
+unit filters that one line (`LogFilterPatterns=`).
+
 DKMS sources are **copied** into `/usr/src` (`gc2607`, `ipu-bridge-gc2607`,
 `ipu6-drivers`) so they rebuild on kernel upgrades.
 
 ## Troubleshooting
 
 - `journalctl -u gc2607-virtual-camera -b` — pipeline errors and mode switches.
+- `VIDIOC_REQBUFS ... Device or resource busy`: another process holds a raw
+  IPU6 node; the log line after it names the process. `verify.sh` fails if
+  the raw nodes are reachable by the desktop user.
 - Testing with a short capture always shows black: the sensor starts ~1.5 s
   after the first reader appears. Grab 150 frames (`verify.sh --live`).
 - `v4l2src device=/dev/video60` fails with "busy" while PipeWire holds the node;

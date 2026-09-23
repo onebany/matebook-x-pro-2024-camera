@@ -44,11 +44,13 @@ def log(msg):
     print(msg, flush=True)
 
 
-def other_holders(device=DEVICE):
-    """PIDs other than ours that have `device` open (scan of /proc/*/fd)."""
-    try:
-        rdev = os.stat(device).st_rdev
-    except OSError:
+def other_holders(*devices):
+    """PIDs other than ours that have any of `devices` open (scan of /proc/*/fd)."""
+    rdevs = set()
+    for device in devices or (DEVICE,):
+        with contextlib.suppress(OSError):
+            rdevs.add(os.stat(device).st_rdev)
+    if not rdevs:
         return set()
     me, pids = os.getpid(), set()
     for pid in os.listdir("/proc"):
@@ -60,12 +62,35 @@ def other_holders(device=DEVICE):
             continue
         for fd in fds:
             try:
-                if os.stat(f"/proc/{pid}/fd/{fd}").st_rdev == rdev:
+                if os.stat(f"/proc/{pid}/fd/{fd}").st_rdev in rdevs:
                     pids.add(int(pid))
                     break
             except OSError:
                 continue
     return pids
+
+
+def ipu6_nodes():
+    """Raw IPU6 capture nodes; CamHAL fails with EBUSY if anyone else holds one."""
+    base = "/sys/class/video4linux"
+    nodes = []
+    for name in os.listdir(base):
+        with contextlib.suppress(OSError), open(f"{base}/{name}/name") as f:
+            if f.read().startswith("Intel IPU6"):
+                nodes.append(f"/dev/{name}")
+    return nodes
+
+
+def describe(pids):
+    """'comm[pid]' list for log messages."""
+    out = []
+    for pid in sorted(pids):
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                out.append(f"{f.read().strip()}[{pid}]")
+        except OSError:
+            out.append(f"?[{pid}]")
+    return ", ".join(out)
 
 
 def decide(mode, busy, now, idle_since, retry_at):
@@ -197,6 +222,9 @@ class VCam:
         err, _dbg = msg.parse_error()
         log(f"camera pipeline error: {err.message}; retry in {RETRY_SEC:.0f}s")
         self.camera.set_state(self.Gst.State.NULL)
+        holders = other_holders(*ipu6_nodes())
+        if holders:
+            log(f"raw IPU6 node is held by {describe(holders)}; CamHAL cannot start while it is")
         self.splash.set_state(self.Gst.State.PLAYING)
         self.mode = "splash"
         self.retry_at = time.monotonic() + RETRY_SEC

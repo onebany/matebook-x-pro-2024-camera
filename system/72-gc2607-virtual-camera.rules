@@ -1,0 +1,12 @@
+# GC2607 virtual camera
+#
+# 1. Raw Intel IPU6 capture nodes belong to the root-owned camera service.
+#    MODE alone is not enough: 70-uaccess.rules tags every video4linux device
+#    "uaccess" and 73-seat-late.rules then grants the logged-in user an ACL that
+#    overrides MODE. So drop the tag here; this file must sort between those two
+#    (hence 72-). Without it a browser in a video call enumerates the 48 raw
+#    "ipu6" nodes, grabs /dev/video0, and CamHAL fails with
+#      VIDIOC_REQBUFS error: Device or resource busy
+# 2. The loopback is world-accessible for PipeWire and direct V4L2 clients.
+SUBSYSTEM=="video4linux", ENV{ID_V4L_PRODUCT}=="ipu6", TAG-="uaccess", GROUP="root", MODE="0600"
+KERNEL=="video60", SUBSYSTEM=="video4linux", GROUP="video", MODE="0666", TAG+="uaccess"

@@ -12,14 +12,17 @@ Environment=LD_LIBRARY_PATH=/opt/gc2607-ipu6/lib:/opt/gc2607-ipu6/lib/libcamhal/
 Environment=GST_PLUGIN_PATH=/opt/gc2607-ipu6/lib/gstreamer-1.0
 Environment=GST_REGISTRY=/opt/gc2607-ipu6/gstreamer-registry.bin
 ExecStartPre=/sbin/modprobe v4l2loopback
-ExecStart=/usr/local/bin/gc2607-virtual-camera
+# stdbuf: CamHAL prints through block-buffered libc stdout, so its errors
+# reached the journal hours late (13:01 errors logged at 14:04) and split our
+# own lines mid-way. Line buffering makes them immediate and whole.
+ExecStart=/usr/bin/stdbuf -oL -eL /usr/local/bin/gc2607-virtual-camera
 Restart=on-failure
 RestartSec=10
-# Intel CamHAL logs "SetControl ... Invalid argument" for every frame (the
-# gc2607 driver lacks exposure/gain controls; capture is unaffected). Keep that
-# flood out of the journal: ~1000 lines per 10 min otherwise.
-LogRateLimitIntervalSec=30
-LogRateLimitBurst=100
+# CamHAL writes V4L2_CID_DIGITAL_GAIN on every frame and the gc2607 driver has
+# no such control, so each frame logs "SetControl ... Invalid argument" (30/s).
+# Capture is unaffected; drop exactly that line instead of rate-limiting the
+# whole unit, which also swallowed our own messages.
+LogFilterPatterns=~SetControl.*Invalid argument
 
 [Install]
 WantedBy=multi-user.target
