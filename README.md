@@ -6,11 +6,20 @@ This repo builds that stack and exposes it as an on-demand virtual webcam
 **"GC2607 Virtual Camera"** (`/dev/video60`): the sensor and its LED are on
 only while an application actually reads the camera.
 
+Install (one command; 10-20 min, builds CamHAL):
+
 ```bash
-git clone <repo-url> matebook-x-pro-2024-camera
-cd matebook-x-pro-2024-camera
-sudo ./install.sh        # 10-20 min, builds CamHAL
-./verify.sh --live
+sudo apt install -y git && git clone https://github.com/onebany/matebook-x-pro-2024-camera && sudo ./matebook-x-pro-2024-camera/install.sh
+```
+
+Check: `./matebook-x-pro-2024-camera/verify.sh --live`
+
+All three MateBook X Pro 2024 repos ([camera](https://github.com/onebany/matebook-x-pro-2024-camera),
+[fingerprint](https://github.com/onebany/matebook-x-pro-2024-fingerprint),
+[audio-power](https://github.com/onebany/matebook-x-pro-2024-audio-power)) at once, then reboot:
+
+```bash
+sudo apt install -y git && for r in camera fingerprint audio-power; do git clone https://github.com/onebany/matebook-x-pro-2024-$r && sudo ./matebook-x-pro-2024-$r/install.sh || break; done
 ```
 
 Built on (pinned commits, cloned into `/usr/local/src/matebook-camera`):
