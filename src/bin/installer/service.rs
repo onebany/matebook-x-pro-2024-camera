@@ -86,10 +86,13 @@ impl Pair {
 // The executable and unit live on potentially different filesystems. Record
 // both generations before the first rename. A restart, lost reply or process
 // interruption is recoverable using only the root-owned state directory.
-fn begin(state: &Path, old: Option<&Pair>, new: &Pair) -> Result<()> {
+fn begin(state: &Path, old: Option<&Pair>, new: &Pair, kind: Start) -> Result<()> {
     fs::create_dir_all(state)?;
     let tmp = tempfile::tempdir_in(state)?;
     new.write(&Paths::together(tmp.path()))?;
+    if kind == Start::Update {
+        fs::File::create_new(tmp.path().join("guarded"))?.sync_all()?;
+    }
     if let Some(pair) = old {
         let before = tmp.path().join("before");
         fs::create_dir(&before)?;
@@ -109,15 +112,18 @@ fn finish(state: &Path) -> Result<()> {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Start {
-    Fresh,
+    Install,
     Update,
     Restore,
 }
 
-fn recover(paths: &Paths, state: &Path, start: impl Fn(Start) -> Result<()>) -> Result<()> {
+// Resolve *files* first, without attempting to start an interrupted install.
+// Only a guarded update has a known working predecessor. An explicit rollback
+// or first installation converges forward, even if the replaced service is dead.
+fn recover(paths: &Paths, state: &Path) -> Result<bool> {
     let pending = state.join("pending");
     if !pending.try_exists()? {
-        return Ok(());
+        return Ok(false);
     }
     let new = Pair::read(&Paths::together(&pending))?;
     let before = pending.join("before");
@@ -144,18 +150,15 @@ fn recover(paths: &Paths, state: &Path, start: impl Fn(Start) -> Result<()>) -> 
             pending.display()
         );
     }
-    let (pair, kind) = if let Some(old) = old {
-        (old, Start::Restore)
+    let guarded = pending.join("guarded").try_exists()?;
+    let pair = if guarded {
+        old.context("missing pre-update backup")?
     } else {
-        (new, Start::Fresh)
+        new
     };
     pair.write(paths)?;
-    start(kind)?;
-    ensure!(
-        Pair::read(paths)? == pair,
-        "service files changed during recovery"
-    );
-    finish(state)
+    finish(state)?;
+    Ok(guarded)
 }
 
 fn switch(
@@ -163,23 +166,51 @@ fn switch(
     state: &Path,
     new: &Pair,
     kind: Start,
+    active: impl Fn() -> Result<bool>,
     start: impl Fn(Start) -> Result<()>,
 ) -> Result<()> {
-    let old = if kind == Start::Fresh {
-        None
-    } else {
-        let old = Pair::read(paths)?;
-        old.backup(&state.join("original"))?;
-        Some(old)
+    let existing = || -> Result<Option<Pair>> {
+        if !paths.bin.try_exists()? && !paths.unit.try_exists()? {
+            return Ok(None);
+        }
+        Ok(Some(Pair::read(paths)?))
     };
-    begin(state, old.as_ref(), new)?;
+    let old = existing()?;
+    if kind == Start::Update {
+        ensure!(
+            active()?,
+            "upgrade expects a running service; use service for first installation"
+        );
+        old.as_ref()
+            .context("missing installed service")?
+            .backup(&state.join("original"))?;
+    }
+    begin(state, old.as_ref(), new, kind)?;
+    // A second installer is locked out, but the administrator can still stop
+    // the unit or edit its files while the backups are being written.
+    let check = || -> Result<()> {
+        if kind == Start::Update {
+            ensure!(active()?, "service stopped during upgrade");
+        }
+        ensure!(
+            existing()? == old,
+            "installation changed while preparing update"
+        );
+        Ok(())
+    };
+    if let Err(err) = check() {
+        finish(state)?;
+        return Err(err);
+    }
     if let Err(err) = new.write(paths).and_then(|_| start(kind)) {
-        if old.is_none() {
+        if kind != Start::Update {
             return Err(err);
         }
         eprintln!("Update failed ({err:#}); restoring previous service");
-        recover(paths, state, start)
+        ensure!(recover(paths, state)?, "missing guarded update");
+        start(Start::Restore)
             .context("rollback failed; check journalctl -u gc2607-virtual-camera")?;
+        ensure!(existing()? == old, "service files changed during recovery");
         bail!("restored previous service after failed update: {err:#}");
     }
     ensure!(
@@ -255,7 +286,7 @@ fn running() -> Result<bool> {
 fn restart(kind: Start) -> Result<()> {
     use std::time::{Duration, Instant};
     exec("systemctl", &["daemon-reload"])?;
-    if kind == Start::Fresh {
+    if kind == Start::Install {
         exec("systemctl", &["enable", UNIT])?;
     }
     if kind == Start::Restore {
@@ -283,7 +314,11 @@ pub fn install(stage: &str, prefix: &str) -> Result<()> {
         unit: Path::new("/etc/systemd/system").join(UNIT),
     };
     let state = Path::new(STATE);
-    recover(&paths, state, restart).context("recover interrupted camera install")?;
+    let interrupted_update =
+        recover(&paths, state).context("recover interrupted camera install")?;
+    if interrupted_update && stage == "upgrade" {
+        restart(Start::Restore)?;
+    }
     let backup = state.join("original");
     let pair = if stage == "rollback" {
         Pair::read(&Paths::together(&backup)).context("no original service backup")?
@@ -301,32 +336,20 @@ pub fn install(stage: &str, prefix: &str) -> Result<()> {
                 .into_bytes(),
         }
     };
-    if stage == "upgrade" {
-        ensure!(
-            running()?,
-            "upgrade expects a running service; use service for first installation"
-        );
-    }
-    if stage == "service" {
-        system_config()?;
-        fs::create_dir_all("/usr/local/bin")?;
-        if !paths.bin.try_exists()? && !paths.unit.try_exists()? {
+    let kind = match stage {
+        "service" => {
+            system_config()?;
+            fs::create_dir_all("/usr/local/bin")?;
             println!(
                 "Reboot once after installing firmware or DKMS, even if the first start fails."
             );
-            return switch(&paths, state, &pair, Start::Fresh, restart);
+            Start::Install
         }
-    }
-    let kind = if stage == "rollback" {
-        Start::Restore
-    } else {
-        Start::Update
+        "rollback" => Start::Restore,
+        "upgrade" => Start::Update,
+        _ => unreachable!(),
     };
-    switch(&paths, state, &pair, kind, restart)?;
-    if stage == "service" {
-        exec("systemctl", &["enable", UNIT])?;
-    }
-    Ok(())
+    switch(&paths, state, &pair, kind, running, restart)
 }
 
 #[cfg(test)]
@@ -349,35 +372,102 @@ mod tests {
     }
     #[test]
     fn recovery_after_first_rename() {
-        for fresh in [false, true] {
+        for kind in [Start::Install, Start::Restore, Start::Update] {
             let dir = tempfile::tempdir().unwrap();
             let state = dir.path();
             let paths = Paths::together(state);
             let old = example(1);
             let next = example(2);
-            if !fresh {
+            if kind != Start::Install {
                 old.write(&paths).unwrap();
             }
-            begin(state, (!fresh).then_some(&old), &next).unwrap();
+            begin(state, (kind != Start::Install).then_some(&old), &next, kind).unwrap();
             atomic_write(&paths.bin, &next.bin, 0o755).unwrap();
-            let target = if fresh { &next } else { &old };
-            recover(&paths, state, |kind| {
-                assert_eq!(kind, if fresh { Start::Fresh } else { Start::Restore });
-                assert_eq!(&Pair::read(&paths)?, target);
-                Ok(())
-            })
-            .unwrap();
+            assert_eq!(recover(&paths, state).unwrap(), kind == Start::Update);
+            assert_eq!(
+                Pair::read(&paths).unwrap(),
+                if kind == Start::Update { old } else { next }
+            );
             assert!(!state.join("pending").exists());
-            recover(&paths, state, |_| panic!("repeated recovery")).unwrap();
+            assert!(!recover(&paths, state).unwrap());
+        }
+    }
+    #[test]
+    fn failed_fresh_or_rollback_never_requires_starting_the_failed_build() {
+        for kind in [Start::Install, Start::Restore] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path();
+            let paths = Paths::together(state);
+            if kind == Start::Restore {
+                example(1).write(&paths).unwrap();
+            }
+            assert!(
+                switch(
+                    &paths,
+                    state,
+                    &example(2),
+                    kind,
+                    || Ok(false),
+                    |_| bail!("broken")
+                )
+                .is_err()
+            );
+            assert!(!recover(&paths, state).unwrap());
+            switch(
+                &paths,
+                state,
+                &example(3),
+                kind,
+                || Ok(false),
+                |_| {
+                    assert_eq!(Pair::read(&paths)?, example(3));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+    }
+    #[test]
+    fn abort_when_stopped_or_edited_during_backup() {
+        for stopped in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path();
+            let paths = Paths::together(state);
+            example(1).write(&paths).unwrap();
+            let active = || {
+                if !state.join("pending").exists() {
+                    return Ok(true);
+                }
+                if !stopped {
+                    example(3).write(&paths)?;
+                }
+                Ok(!stopped)
+            };
+            assert!(
+                switch(
+                    &paths,
+                    state,
+                    &example(2),
+                    Start::Update,
+                    active,
+                    |_| panic!("should not restart")
+                )
+                .is_err()
+            );
+            assert!(!state.join("pending").exists());
+            assert_eq!(
+                Pair::read(&paths).unwrap(),
+                example(if stopped { 1 } else { 3 })
+            );
         }
     }
     #[test]
     fn recovery_preserves_an_external_edit() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::together(dir.path());
-        begin(dir.path(), Some(&example(1)), &example(2)).unwrap();
+        begin(dir.path(), Some(&example(1)), &example(2), Start::Update).unwrap();
         example(3).write(&paths).unwrap();
-        assert!(recover(&paths, dir.path(), |_| panic!()).is_err());
+        assert!(recover(&paths, dir.path()).is_err());
         assert_eq!(Pair::read(&paths).unwrap(), example(3));
     }
     #[test]
@@ -386,31 +476,54 @@ mod tests {
         let paths = Paths::together(dir.path());
         let backup = dir.path().join("original");
         example(1).write(&paths).unwrap();
-        switch(&paths, dir.path(), &example(2), Start::Update, |_| Ok(())).unwrap();
+        switch(
+            &paths,
+            dir.path(),
+            &example(2),
+            Start::Update,
+            || Ok(true),
+            |_| Ok(()),
+        )
+        .unwrap();
         let attempts = Cell::new(0);
-        let err = switch(&paths, dir.path(), &example(3), Start::Update, |kind| {
-            let n = attempts.get();
-            attempts.set(n + 1);
-            assert_eq!(
-                kind,
+        let err = switch(
+            &paths,
+            dir.path(),
+            &example(3),
+            Start::Update,
+            || Ok(true),
+            |kind| {
+                let n = attempts.get();
+                attempts.set(n + 1);
+                assert_eq!(
+                    kind,
+                    if n == 0 {
+                        Start::Update
+                    } else {
+                        Start::Restore
+                    }
+                );
+                assert_eq!(Pair::read(&paths)?, example(if n == 0 { 3 } else { 2 }));
                 if n == 0 {
-                    Start::Update
-                } else {
-                    Start::Restore
+                    bail!("startup failed");
                 }
-            );
-            assert_eq!(Pair::read(&paths)?, example(if n == 0 { 3 } else { 2 }));
-            if n == 0 {
-                bail!("startup failed");
-            }
-            Ok(())
-        });
+                Ok(())
+            },
+        );
         assert!(err.is_err());
         assert_eq!(attempts.get(), 2);
         assert_eq!(Pair::read(&paths).unwrap(), example(2));
         let original = Pair::read(&Paths::together(&backup)).unwrap();
         assert_eq!(original, example(1));
-        switch(&paths, dir.path(), &original, Start::Restore, |_| Ok(())).unwrap();
+        switch(
+            &paths,
+            dir.path(),
+            &original,
+            Start::Restore,
+            || Ok(false),
+            |_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(Pair::read(&paths).unwrap(), original);
     }
 }
