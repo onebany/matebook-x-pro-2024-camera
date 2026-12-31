@@ -120,7 +120,11 @@ enum Start {
 // Resolve *files* first, without attempting to start an interrupted install.
 // Only a guarded update has a known working predecessor. An explicit rollback
 // or first installation converges forward, even if the replaced service is dead.
-fn recover(paths: &Paths, state: &Path) -> Result<bool> {
+fn recover(
+    paths: &Paths,
+    state: &Path,
+    resume_guarded: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     let pending = state.join("pending");
     if !pending.try_exists()? {
         return Ok(false);
@@ -157,6 +161,15 @@ fn recover(paths: &Paths, state: &Path) -> Result<bool> {
         new
     };
     pair.write(paths)?;
+    // Retain the recovery record across a failed or interrupted restart. Only
+    // the upgrade caller needs its restored predecessor running before retry.
+    if guarded {
+        resume_guarded()?;
+        ensure!(
+            Pair::read(paths)? == pair,
+            "service files changed during recovery"
+        );
+    }
     finish(state)?;
     Ok(guarded)
 }
@@ -207,10 +220,11 @@ fn switch(
             return Err(err);
         }
         eprintln!("Update failed ({err:#}); restoring previous service");
-        ensure!(recover(paths, state)?, "missing guarded update");
-        start(Start::Restore)
-            .context("rollback failed; check journalctl -u gc2607-virtual-camera")?;
-        ensure!(existing()? == old, "service files changed during recovery");
+        ensure!(
+            recover(paths, state, || start(Start::Restore))
+                .context("rollback failed; check journalctl -u gc2607-virtual-camera")?,
+            "missing guarded update"
+        );
         bail!("restored previous service after failed update: {err:#}");
     }
     ensure!(
@@ -314,11 +328,13 @@ pub fn install(stage: &str, prefix: &str) -> Result<()> {
         unit: Path::new("/etc/systemd/system").join(UNIT),
     };
     let state = Path::new(STATE);
-    let interrupted_update =
-        recover(&paths, state).context("recover interrupted camera install")?;
-    if interrupted_update && stage == "upgrade" {
-        restart(Start::Restore)?;
-    }
+    recover(&paths, state, || {
+        if stage == "upgrade" {
+            restart(Start::Restore)?;
+        }
+        Ok(())
+    })
+    .context("recover interrupted camera install")?;
     let backup = state.join("original");
     let pair = if stage == "rollback" {
         Pair::read(&Paths::together(&backup)).context("no original service backup")?
@@ -383,13 +399,16 @@ mod tests {
             }
             begin(state, (kind != Start::Install).then_some(&old), &next, kind).unwrap();
             atomic_write(&paths.bin, &next.bin, 0o755).unwrap();
-            assert_eq!(recover(&paths, state).unwrap(), kind == Start::Update);
+            assert_eq!(
+                recover(&paths, state, || Ok(())).unwrap(),
+                kind == Start::Update
+            );
             assert_eq!(
                 Pair::read(&paths).unwrap(),
                 if kind == Start::Update { old } else { next }
             );
             assert!(!state.join("pending").exists());
-            assert!(!recover(&paths, state).unwrap());
+            assert!(!recover(&paths, state, || Ok(())).unwrap());
         }
     }
     #[test]
@@ -412,7 +431,7 @@ mod tests {
                 )
                 .is_err()
             );
-            assert!(!recover(&paths, state).unwrap());
+            assert!(!recover(&paths, state, || Ok(())).unwrap());
             switch(
                 &paths,
                 state,
@@ -462,12 +481,35 @@ mod tests {
         }
     }
     #[test]
+    fn guarded_recovery_keeps_checkpoint_until_writer_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let paths = Paths::together(state);
+        example(1).write(&paths).unwrap();
+        assert!(
+            switch(
+                &paths,
+                state,
+                &example(2),
+                Start::Update,
+                || Ok(true),
+                |_| bail!("both starts failed")
+            )
+            .is_err()
+        );
+        assert_eq!(Pair::read(&paths).unwrap(), example(1));
+        assert!(state.join("pending").exists());
+        assert!(recover(&paths, state, || bail!("still not ready")).is_err());
+        assert!(recover(&paths, state, || Ok(())).unwrap());
+        assert!(!state.join("pending").exists());
+    }
+    #[test]
     fn recovery_preserves_an_external_edit() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::together(dir.path());
         begin(dir.path(), Some(&example(1)), &example(2), Start::Update).unwrap();
         example(3).write(&paths).unwrap();
-        assert!(recover(&paths, dir.path()).is_err());
+        assert!(recover(&paths, dir.path(), || Ok(())).is_err());
         assert_eq!(Pair::read(&paths).unwrap(), example(3));
     }
     #[test]
