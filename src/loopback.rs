@@ -148,14 +148,14 @@ impl Output for Loopback {
         {
             bail!("loopback disconnected");
         }
-        let mut wake = Wake::Tick;
-        for event in events::drain(&self.device, 16)? {
-            if event.kind() == self.usage {
-                let count = u32::from_ne_bytes(event.raw().u[..4].try_into().unwrap());
-                wake = Wake::Client(count != 0);
-            }
+        // One transition per call: never collapse a queued OFF followed by ON.
+        if let Some(event) = events::dequeue(&self.device)?
+            && event.kind() == self.usage
+        {
+            let count = u32::from_ne_bytes(event.raw().u[..4].try_into().unwrap());
+            return Ok(Wake::Client(count != 0));
         }
-        Ok(wake)
+        Ok(Wake::Tick)
     }
     fn send(&self, frame: &[u8]) -> Result<()> {
         // A second write would be a new frame, not a continuation of the first.

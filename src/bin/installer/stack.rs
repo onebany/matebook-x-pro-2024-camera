@@ -124,6 +124,22 @@ pub fn dkms(src: &str) -> Result<()> {
     )
 }
 
+// Never transfer a source directory's owner or mode onto /usr/lib or /usr/include.
+fn copy_children(from: &Path, to: &Path, libraries: bool) -> Result<()> {
+    fs::create_dir_all(to)?;
+    let mut copy = Command::new("cp");
+    copy.args(["-RP", "--preserve=mode", "-t"])
+        .arg(to)
+        .arg("--");
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        if !libraries || entry.file_name().as_encoded_bytes().starts_with(b"lib") {
+            copy.arg(entry.path());
+        }
+    }
+    run(&mut copy)
+}
+
 pub fn firmware(src: &str) -> Result<()> {
     let bins = format!("{src}/ipu6-camera-bins");
     fs::create_dir_all("/lib/firmware/intel/ipu")?;
@@ -154,20 +170,11 @@ pub fn firmware(src: &str) -> Result<()> {
             symlink(&name, link)?;
         }
     }
-    exec(
-        "rsync",
-        &[
-            "-a",
-            "--include=lib*",
-            "--exclude=*",
-            &format!("{bins}/lib/"),
-            "/usr/lib/",
-        ],
-    )?;
-    for dir in ["include", "lib/pkgconfig"] {
-        exec(
-            "rsync",
-            &["-a", &format!("{bins}/{dir}/"), &format!("/usr/{dir}/")],
+    for dir in ["lib", "include", "lib/pkgconfig"] {
+        copy_children(
+            &Path::new(&bins).join(dir),
+            &Path::new("/usr").join(dir),
+            dir == "lib",
         )?;
     }
     exec("ldconfig", &[])?;
@@ -224,6 +231,24 @@ pub fn hal(src: &str, prefix: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn system_dir_mode_is_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        fs::set_permissions(a.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(b.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(a.path().join("libfoo.so.1"), b"test").unwrap();
+        symlink("libfoo.so.1", a.path().join("libfoo.so")).unwrap();
+        fs::create_dir(a.path().join("firmware")).unwrap();
+        copy_children(a.path(), b.path(), true).unwrap();
+        assert_eq!(
+            fs::metadata(b.path()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(b.path().join("libfoo.so").is_symlink());
+        assert!(!b.path().join("firmware").exists());
+    }
     #[test]
     fn pinned_dkms_syntax() {
         assert_eq!(version("#\nPACKAGE_VERSION=\"0.3.1\"\n").unwrap(), "0.3.1");

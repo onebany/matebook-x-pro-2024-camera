@@ -182,17 +182,26 @@ pub fn status(live: bool) -> Result<()> {
         raw > 0 && readable == 0,
         &format!("{readable} of {raw} IPU6 nodes readable by desktop user (expected 0)"),
     );
-    check(node().is_ok(), "PipeWire GC2607 Video/Source");
+    if !live {
+        check(
+            retry_node(node, Duration::from_secs(2)).is_ok(),
+            "PipeWire GC2607 Video/Source",
+        );
+    }
     ensure!(!failed, "camera checks failed");
     if live {
         println!("Opening camera via PipeWire (LED on); no frames will be saved");
-        if let Err(err) = capture(node()?) {
-            eprintln!("{err:#}; retrying after PipeWire re-enumeration");
-            std::thread::sleep(Duration::from_secs(2));
-            capture(node()?)?;
-        }
+        retry_node(|| node().and_then(capture), Duration::from_secs(2))?;
     }
     Ok(())
+}
+
+fn retry_node<T>(mut attempt: impl FnMut() -> Result<T>, wait: Duration) -> Result<T> {
+    attempt().or_else(|err| {
+        eprintln!("{err:#}; retrying after PipeWire re-enumeration");
+        std::thread::sleep(wait);
+        attempt()
+    })
 }
 
 // Sample a sparse luma grid; never persist the pictures, even on a timeout.
@@ -264,6 +273,22 @@ fn capture(id: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pipewire_retry_includes_lookup() {
+        let mut attempts = 0;
+        let id = retry_node(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    bail!("missing node");
+                }
+                Ok(42)
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!((id, attempts), (42, 2));
+    }
     #[test]
     fn synthetic_capture_sessions() {
         gst::init().unwrap();

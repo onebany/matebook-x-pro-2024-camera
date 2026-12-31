@@ -72,6 +72,10 @@ impl Stream {
         }
         Ok(())
     }
+    pub fn discard_queued(&self) {
+        // max-buffers=1: never carry a queued grace-period frame across clients.
+        let _ = self.sink.try_pull_sample(gst::ClockTime::ZERO);
+    }
     pub fn pull(&self, timeout: Duration) -> Result<Option<gst::Sample>> {
         let sample = self
             .sink

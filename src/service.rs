@@ -109,6 +109,7 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
     let mut demand = Demand::new(Instant::now());
     let mut active: Option<Session> = None;
     let mut heartbeat = Instant::now();
+    let mut pending = None;
     let clear = || -> Result<()> {
         // Overwrite the whole configured loopback ring (max_buffers=4), not
         // just the newest slot. Do not publish live frames during idle grace.
@@ -122,14 +123,26 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
             sd_notify::notify(false, &[NotifyState::Watchdog])?;
             heartbeat = Instant::now();
         }
-        match out.wait(demand.timeout(active.is_some()))? {
+        let event = match pending.take() {
+            Some(event) => event,
+            None => out.wait(demand.timeout(active.is_some()))?,
+        };
+        match event {
             Wake::Quit => {
                 clear()?;
                 return stream.stop();
             }
             Wake::Client(busy) => {
-                if !busy && demand.busy {
+                if demand.busy {
+                    // v4l2loopback can replace an unread OFF with ON in its
+                    // one-slot event queue. Treat consecutive ONs as a reopen.
                     clear()?;
+                    if busy && cfg.idle.is_zero() && active.take().is_some() {
+                        stream.stop()?;
+                    }
+                }
+                if busy && active.is_some() {
+                    stream.discard_queued();
                 }
                 demand.event(busy, Instant::now(), cfg.idle);
             }
@@ -157,7 +170,12 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
             }
         };
         match next {
-            Ok(Some(frame)) if demand.busy => out.send(frame)?,
+            // A reader can go away while pull() or conversion is running.
+            // In that case discard this frame before handling the transition.
+            Ok(Some(frame)) if demand.busy => match out.wait(Duration::ZERO)? {
+                Wake::Tick => out.send(frame)?,
+                event => pending = Some(event),
+            },
             Ok(None) if demand.busy && active.as_ref().is_some_and(|s| s.last.is_none()) => {
                 out.send(black)?
             }
@@ -221,6 +239,45 @@ fn log_raw_holders() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_disappears_during_pull() {
+        use std::cell::Cell;
+        struct EarlyClose {
+            steps: Cell<usize>,
+            clears: Cell<usize>,
+        }
+        impl Output for EarlyClose {
+            fn wait(&self, timeout: Duration) -> Result<Wake> {
+                let step = self.steps.get();
+                self.steps.set(step + 1);
+                Ok(match step {
+                    0 => Wake::Client(true),
+                    1 => Wake::Tick,
+                    2 => Wake::Client(false),
+                    _ => {
+                        assert!(!timeout.is_zero());
+                        assert!(self.clears.get() >= 4);
+                        Wake::Quit
+                    }
+                })
+            }
+            fn send(&self, bytes: &[u8]) -> Result<()> {
+                assert_eq!(bytes[0], 16, "published a captured frame across disconnect");
+                self.clears.set(self.clears.get() + 1);
+                Ok(())
+            }
+        }
+        gst::init().unwrap();
+        let mut cfg = Config::load().unwrap();
+        cfg.idle = Duration::ZERO;
+        let stream = Stream::source(&cfg, "videotestsrc is-live=true pattern=white").unwrap();
+        let output = EarlyClose {
+            steps: Cell::new(0),
+            clears: Cell::new(0),
+        };
+        run(&cfg, &stream, &output, &frame::black(cfg.frame_size())).unwrap();
+    }
+
     #[test]
     fn demand_deadlines_and_failure() {
         let now = Instant::now();

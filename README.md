@@ -18,8 +18,10 @@ Close apps using the webcam. From this checkout as the desktop user:
 It replaces **only the executable and systemd unit**; no firmware, modules,
 WirePlumber or HAL rebuild. The service announces readiness after configuring
 and writing the first black frame to the loopback. If the update or restart
-fails, the installer tries to restore the previous executable and unit. The
-first backup stays in `/var/lib/gc2607-virtual-camera/original/`. To restore it:
+fails, the installer tries to restore the previous executable and unit and
+checks that the loopback is serving capture again. If the installer was
+interrupted, rerun the same command: it checks for an unfinished switch
+before starting another. The first backup stays in `/var/lib/gc2607-virtual-camera/original/`. To restore it:
 
 ```sh
 ./install.sh rollback
