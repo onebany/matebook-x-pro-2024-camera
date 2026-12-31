@@ -1,27 +1,28 @@
 [Unit]
 Description=GC2607 on-demand virtual camera (/dev/video60)
 After=systemd-modules-load.service systemd-tmpfiles-setup.service
-# A broken camera must never loop: 5 attempts per 5 min, then stay down.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
+# READY follows S_FMT, the first write and udev announcement. Ubuntu's
+# uutils stdbuf can be a parent process, not an exec of the Rust binary.
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=30
+TimeoutStopSec=10
+WatchdogSec=30
 Environment=GC2607_VCAM_DEVICE=/dev/video60
-Environment=GC2607_VCAM_IDLE_SEC=3
 Environment=LD_LIBRARY_PATH=/opt/gc2607-ipu6/lib:/opt/gc2607-ipu6/lib/libcamhal/plugins
 Environment=GST_PLUGIN_PATH=/opt/gc2607-ipu6/lib/gstreamer-1.0
 Environment=GST_REGISTRY=/opt/gc2607-ipu6/gstreamer-registry.bin
+EnvironmentFile=-/etc/default/gc2607-virtual-camera
 ExecStartPre=/sbin/modprobe v4l2loopback
-# stdbuf: CamHAL prints through block-buffered libc stdout, so its errors
-# reached the journal hours late (13:01 errors logged at 14:04) and split our
-# own lines mid-way. Line buffering makes them immediate and whole.
+# Keep CamHAL diagnostics line buffered in the journal.
 ExecStart=/usr/bin/stdbuf -oL -eL /usr/local/bin/gc2607-virtual-camera
 Restart=on-failure
 RestartSec=10
-# CamHAL writes V4L2_CID_DIGITAL_GAIN on every frame and the gc2607 driver has
-# no such control, so each frame logs "SetControl ... Invalid argument" (30/s).
-# Capture is unaffected; drop exactly that line instead of rate-limiting the
-# whole unit, which also swallowed our own messages.
+# The pinned gc2607 driver lacks V4L2_CID_DIGITAL_GAIN (one message/frame).
 LogFilterPatterns=~SetControl.*Invalid argument
 
 [Install]

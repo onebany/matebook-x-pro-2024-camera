@@ -1,0 +1,21 @@
+[package]
+name = "gc2607-virtual-camera"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.94"
+license = "GPL-2.0-or-later"
+default-run = "gc2607-virtual-camera"
+
+[dependencies]
+anyhow = "1"
+edgefirst-v4l2 = "0.2.3"
+gst = { package = "gstreamer", version = "0.24", features = ["v1_22"] }
+gst-app = { package = "gstreamer-app", version = "0.24", features = ["v1_22"] }
+gst-video = { package = "gstreamer-video", version = "0.24", features = ["v1_22"] }
+nix = { version = "0.31", features = ["poll", "signal", "user", "fs"] }
+sd-notify = "0.4"
+serde_json = "1"
+tempfile = { version = "3.24", default-features = false }
+
+[profile.release]
+strip = "debuginfo"

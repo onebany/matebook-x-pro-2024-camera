@@ -1,95 +1,172 @@
-# Huawei MateBook X Pro 2024 — camera (GC2607 / Intel IPU6) on Ubuntu
+# Huawei MateBook X Pro 2024 — GC2607 / Intel IPU6 on Ubuntu
 
-The laptop's GalaxyCore GC2607 sits behind Intel IPU6 (Meteor Lake). Raw V4L2
-gives uncalibrated Bayer; Intel CamHAL + `icamerasrc` produce a usable image.
-This repo builds that stack and exposes it as an on-demand virtual webcam
-**"GC2607 Virtual Camera"** (`/dev/video60`): the sensor and its LED are on
-only while an application actually reads the camera.
+On-demand **GC2607 Virtual Camera** (`/dev/video60`) for PipeWire, browsers and
+V4L2 clients. The Rust service outputs **1920×1080 YUYV at 30 fps** by default.
+The desktop never needs access to the raw IPU6 capture nodes. No Python runtime,
+frame files, network service or permanent camera stream.
 
-Install (one command; 10-20 min, builds CamHAL):
+## Update an existing working installation
 
-```bash
-sudo apt install -y git && git clone https://github.com/onebany/matebook-x-pro-2024-camera && sudo ./matebook-x-pro-2024-camera/install.sh
+Close apps using the webcam. From this checkout as the desktop user:
+
+```sh
+./install.sh upgrade
+./verify.sh
 ```
 
-Check: `./matebook-x-pro-2024-camera/verify.sh --live`
+`upgrade` builds in release mode, runs a synthetic test, then requests sudo.
+It replaces **only the executable and systemd unit**; no firmware, modules,
+WirePlumber or HAL rebuild. The service announces readiness after configuring
+and writing the first black frame to the loopback. If the update or restart
+fails, the installer tries to restore the previous executable and unit. The
+first backup stays in `/var/lib/gc2607-virtual-camera/original/`. To restore it:
 
-All three MateBook X Pro 2024 repos ([camera](https://github.com/onebany/matebook-x-pro-2024-camera),
-[fingerprint](https://github.com/onebany/matebook-x-pro-2024-fingerprint),
-[audio-power](https://github.com/onebany/matebook-x-pro-2024-audio-power)) at once, then reboot:
-
-```bash
-sudo apt install -y git && for r in camera fingerprint audio-power; do git clone https://github.com/onebany/matebook-x-pro-2024-$r && sudo ./matebook-x-pro-2024-$r/install.sh || break; done
+```sh
+./install.sh rollback
 ```
 
-Built on (pinned commits, cloned into `/usr/local/src/matebook-camera`):
+Readiness doesn't exercise the physical sensor. To test it explicitly:
 
-- [AlexDaichendt/gc2607-camera-linux](https://github.com/AlexDaichendt/gc2607-camera-linux) — sensor driver, ipu-bridge patch, HAL patches + tuning
-- [intel/ipu6-camera-bins](https://github.com/intel/ipu6-camera-bins), [intel/icamerasrc](https://github.com/intel/icamerasrc) (`icamerasrc_slim_api`)
-
-## How it works
-
-```
-appsrc ──► v4l2sink /dev/video60          (always attached → PipeWire node exists)
-  ▲
-  ├── splash: videotestsrc black           idle, sensor off
-  └── camera: icamerasrc → flip → scale    while another process holds /dev/video60
+```sh
+./verify.sh --live
 ```
 
-`gc2607-virtual-camera.py` (systemd, root):
+This turns on the LED and measures time to the first non-black frame, actual
+frame rate, distinct frames and the fraction of sampled luma at the black and
+white limits. It reads through PipeWire, keeping only samples and statistics
+in memory. It retries once if the node was just recreated. To compare versions,
+run the same command before and after `upgrade`, with the same lighting, all
+other camera clients closed and the LED off before each run. The timing includes
+PipeWire startup, not the display's glass-to-glass latency. Actual quality and
+startup depend on the sensor, exposure, Intel tuning and the client; there is
+no claim of parity with the Windows processing stack.
 
-- watches `/dev/video60` with **inotify**; on open/close it scans `/proc/*/fd`
-  for other holders and switches feeders. No polling while idle.
-- on a camera pipeline **error** it drops back to splash and retries after 2 s
-  (previously an error left a black frozen picture until the app reopened),
-  and logs which process holds a raw IPU6 node if that is the cause.
-- after the first frame it fires `udevadm trigger --action=change` on the
-  loopback so WirePlumber re-probes the node (fixes "no camera" after boot
-  when WirePlumber enumerated before the producer attached). No WirePlumber
-  restarts anymore.
-- stops the sensor 3 s after the last reader leaves (`GC2607_VCAM_IDLE_SEC`).
+## Picture settings
 
-System bits in `system/`: modprobe options, udev (raw IPU6 nodes root-only,
-loopback 0666), WirePlumber rule (hide raw nodes, prioritise the virtual
-camera), tmpfiles for CamHAL's cache, dracut drop-in that puts the IPU6
-firmware into the initramfs (without it `intel-ipu6` probes before `/lib/firmware`
-is mounted and stays dead for the session).
+Optional, in `/etc/default/gc2607-virtual-camera` (one assignment per line):
 
-The udev rule also drops the `uaccess` tag from the raw IPU6 nodes. Without
-that, logind grants the desktop user an ACL on all 48 of them regardless of
-`MODE`; a browser in a video call (Chromium does its own V4L2 enumeration)
-then opens `/dev/video0`, claims its buffer queue, and CamHAL fails with
-`VIDIOC_REQBUFS ... Device or resource busy` — a black picture in the call.
+```ini
+GC2607_VCAM_PROFILE=natural
+GC2607_VCAM_RESOLUTION=1080p
+GC2607_VCAM_ANTIBANDING=auto
+GC2607_VCAM_EV=0
+GC2607_VCAM_INPUT_RANGE=full
+GC2607_VCAM_BUFFERS=4
+GC2607_VCAM_IDLE_SEC=1
+```
 
-Known upstream gap: CamHAL writes `V4L2_CID_DIGITAL_GAIN` on every frame and
-the gc2607 driver does not implement it, so CamHAL logs
-`SetControl ... Invalid argument` 30 times a second. Capture is unaffected; the
-unit filters that one line (`LogFilterPatterns=`).
+Close clients and run `sudo systemctl restart gc2607-virtual-camera` after
+editing. A bad value fails startup rather than silently changing capture.
 
-DKMS sources are **copied** into `/usr/src` (`gc2607`, `ipu-bridge-gc2607`,
-`ipu6-drivers`) so they rebuild on kernel upgrades.
+- `natural`: slight midtone lift. `neutral`: no tone lift. `low-light`: a
+  stronger lift plus edge-aware spatial luma denoising; no temporal blending
+  or motion trails. All three retain automatic exposure and white balance.
+- `1080p` avoids downscaling; `720p` is a compatibility option for slow or
+  resolution-limited apps. Conferencing services can still reduce resolution.
+- Under flickering lamps choose `50` or `60` according to the local mains
+  frequency, or `auto` / `off`. `EV` is an **integer step** from −3 to 3;
+  GC2607 metadata specifies 1/3 EV per step. Try `1` for a backlit face.
+- `INPUT_RANGE=full` matches the pinned `gc2607-uf.xml`. `limited` requests
+  reduced range instead, and skips compressing it twice. Output is video
+  range, declared Rec. 709. Check clipping under your lighting before tuning.
+- `BUFFERS` selects 3–6 HAL buffers; try the old `6` if capture is unstable.
+  The application queue is always limited to one newest frame.
+- `IDLE_SEC` (0–30) keeps the sensor warm briefly across reconnects. The
+  loopback is cleared immediately on stream-off. Set `0` for immediate stop.
+
+## What changed
+
+```
+icamerasrc (Intel ISP, NV12 1080p30) → appsink (latest only)
+  → Rust: 180° rotation + tone/range + chroma interpolation + YUYV packing
+  → write(/dev/video60) → PipeWire / V4L2
+```
+
+A single writer stays attached with `exclusive_caps=1`. A black frame keeps
+the node discoverable; `udevadm trigger` asks WirePlumber to probe it again.
+No 30 fps black generator while idle. The service subscribes to v4l2loopback's
+`V4L2_EVENT_PRI_CLIENT_USAGE` (including the Ubuntu alias). Actual streaming,
+not a capability probe, starts the sensor. This removes the former 300 ms
+debounce and `/proc` scan on open. On stop the service clears the ring and
+stops the sensor after the grace period. On error, EOS or stall it returns to
+black, checks for competing raw IPU6 holders and retries after 2 s if needed.
+A systemd watchdog covers stuck HAL calls.
+
+Rust reads the GStreamer planes using their actual offsets and strides. One
+reused output buffer replaces the old flip, color conversion, unconditional
+720p resize, Python callback and `appsrc` writer queue. The optional 720p
+path scales NV12 first. Firmware, the kernel drivers and Intel's CamHAL,
+`icamerasrc` and GStreamer are external dependencies, not Rust replacements.
+
+## Build, test and benchmark without activating the webcam
+
+Rust 1.94+ and GStreamer 1.22+ with the app/video development packages and
+base plugins. `install.sh` and `verify.sh` are launchers for the Rust programs.
+
+```sh
+cargo test --locked --release
+cargo run --locked --release -- --selftest
+cargo run --locked --release -- --bench
+GC2607_VCAM_PROFILE=low-light cargo run --locked --release -- --bench
+```
+
+`--bench` feeds the same NV12 1080p SMPTE frame through the old GStreamer
+transforms and the new path, without real-time pacing. It reports median and
+p95 for 200 iterations after 20 warmups, including the appsrc/appsink handoff
+on both sides. **Not** a measurement of sensor startup, the Python process,
+loopback writes, or end-to-end latency. Run on an otherwise idle CPU.
+
+## First installation only
+
+For Ubuntu 26.04/26.10 on the Meteor Lake MateBook, with PipeWire/WirePlumber,
+dracut initramfs, a v4l2loopback module supporting client events (0.15.3 on
+26.10), and Secure Boot off or DKMS modules signed with an enrolled MOK.
+Install Rust 1.94+ if the distribution's Cargo is older. From a trusted checkout:
+
+```sh
+./install.sh
+# Reboot once to pick up firmware, DKMS and udev changes, then:
+./verify.sh
+```
+
+Without arguments this installs packages, fetches pinned sources, builds DKMS
+and the HAL, installs the firmware and configures the service. This is a system
+change, not a routine software update. The first start may fail until reboot.
+Stages can also be requested separately: `packages sources dkms firmware hal
+service`. The upstream stack installs in `/usr/local/src/matebook-camera` and
+`/opt/gc2607-ipu6`. `service` also updates system configuration; unlike
+`upgrade`, full installation and these other stages are not covered by the
+executable/unit rollback. Keep any local systemd overrides under review.
+
+- [AlexDaichendt/gc2607-camera-linux](https://github.com/AlexDaichendt/gc2607-camera-linux):
+  driver, ipu-bridge, IPU6 patches and tuning assets.
+- [Intel camera bins](https://github.com/intel/ipu6-camera-bins) and
+  [icamerasrc](https://github.com/intel/icamerasrc). Pins in
+  `src/bin/installer/stack.rs`.
+
+The rules in `system/` hide raw nodes, remove their `uaccess` tag before
+logind grants ACLs, prioritize the virtual source, configure loopback and the
+CamHAL cache, and include the IPU6 firmware in the initramfs. As before,
+`/dev/video60` is mode 0666: any local process with access can request the
+camera. The WirePlumber profile also disables its libcamera monitor.
 
 ## Troubleshooting
 
-- `journalctl -u gc2607-virtual-camera -b` — pipeline errors and mode switches.
-- `VIDIOC_REQBUFS ... Device or resource busy`: another process holds a raw
-  IPU6 node; the log line after it names the process. `verify.sh` fails if
-  the raw nodes are reachable by the desktop user.
-- Testing with a short capture always shows black: the sensor starts ~1.5 s
-  after the first reader appears. Grab 150 frames (`verify.sh --live`).
-- `v4l2src device=/dev/video60` fails with "busy" while PipeWire holds the node;
-  test through `pipewiresrc`.
-- Flatpak apps need `--device=all` (or the camera portal) to see `/dev/video60`.
-
-## Requirements
-
-Ubuntu 26.04 (kernel 7.0, dracut initramfs, PipeWire 1.6 / WirePlumber 0.5).
-Secure Boot off, or DKMS modules signed with an enrolled MOK.
+- `journalctl -u gc2607-virtual-camera -b` shows starts, first frame time,
+  stops and failures. `SetControl ... Invalid argument` from unsupported
+  digital gain on the pinned driver is filtered by the unit.
+- A missing `device-name` property may indicate IPU6 firmware was not available
+  during boot. Check `dkms status`, `/dev/ipu-psys0` and the kernel journal.
+- `VIDIOC_REQBUFS ... Device or resource busy`: check for a raw IPU6 holder.
+  `./verify.sh` checks that the desktop cannot open the raw capture nodes.
+- If output is busy, close other readers and writers, including `v4l2-relayd`.
+  `keep_format` is a V4L2 control, **not** a module option in 0.15.3; it must
+  be off for the writer to claim a different resolution. Test via PipeWire,
+  not a competing direct V4L2 reader. Use the camera portal for sandboxed apps.
 
 ## License
 
-GPL-2.0-or-later. `system/` configs are adapted from
-[gc2607-camera-linux](https://github.com/AlexDaichendt/gc2607-camera-linux)
-(no license file upstream; credited here). The sensor driver, HAL patches and
-tuning assets are that project's work and are fetched at install time, not
-redistributed.
+GPL-2.0-or-later for this project's code. System configs adapted from
+[gc2607-camera-linux](https://github.com/AlexDaichendt/gc2607-camera-linux).
+The external driver, firmware, HAL patches and tuning assets are fetched at
+install time, not redistributed in this repository.
