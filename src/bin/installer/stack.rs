@@ -10,7 +10,13 @@ fn kernel() -> Result<String> {
 }
 
 pub fn packages() -> Result<()> {
-    let packages = "git rsync acl build-essential dkms cmake ninja-build pkg-config automake autoconf libtool v4l-utils v4l2loopback-dkms libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-extra1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools gstreamer1.0-pipewire libexpat1-dev libdrm-dev libva-dev libssl-dev pciutils pipewire-bin";
+    // DKMS calls zstd on Ubuntu's generic kernel. GStreamer VA headers live in
+    // plugins-extra; the broader plugins-bad development package pulls in OpenCV.
+    let packages = "git rsync acl build-essential dkms zstd cmake ninja-build pkg-config \
+        automake autoconf libtool v4l-utils v4l2loopback-dkms libgstreamer1.0-dev \
+        libgstreamer-plugins-base1.0-dev libgstreamer-plugins-extra1.0-dev \
+        gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-tools \
+        gstreamer1.0-pipewire libexpat1-dev libdrm-dev libva-dev libssl-dev pciutils pipewire-bin";
     run(Command::new("apt-get")
         .args(["install", "-y", "--no-install-recommends"])
         .args(packages.split_ascii_whitespace())
