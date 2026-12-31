@@ -66,9 +66,24 @@ no claim of parity with the Windows processing stack.
 
 - Compare those rates with the actual PipeWire result. For example, ~30
   receiver events/s but ~15 plugin frames/s points upstream of conversion.
-  If PipeWire lists only an older size, the warning refers to its cached
-  capabilities, not the negotiated live sample. If an app cannot discover
-  the new mode, try reopening it or signing out and back in when convenient.
+
+### Black preview or “Could not play camera stream” in GNOME Snapshot
+
+After a resolution change, PipeWire can still advertise the previous size.
+Snapshot requests that exact size and fails before the LED comes on, even
+when a client with no fixed resolution works. Both verification modes now
+check the advertised size before opening a stream. `--live` also requests
+that size explicitly. If `./verify.sh` reports a mismatch, close all camera
+apps first. Outside a call (audio may pause briefly), run **as the desktop
+user**, without sudo:
+
+```sh
+systemctl --user restart wireplumber
+./verify.sh
+```
+
+Reopen Snapshot once the check passes. Neither a camera stack reinstall
+nor a reboot is needed to refresh WirePlumber's device list.
 
 ## Picture settings
 

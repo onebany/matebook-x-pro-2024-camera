@@ -108,42 +108,59 @@ fn command(name: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(data.stdout)?)
 }
 
-fn node(loopback: &str) -> Result<u64> {
+fn node() -> Result<String> {
+    // Re-read both ends after a hotplug, including when the node ID changed.
+    let loopback = fs::read_to_string("/sys/class/video4linux/video60/format")?;
     let entries: Vec<Value> = serde_json::from_str(&command("pw-dump", &[])?)?;
+    capture_source(&entries, &loopback)
+}
+
+fn capture_source(entries: &[Value], loopback: &str) -> Result<String> {
     let camera = entries
         .iter()
         .find(|e| {
             let props = &e["info"]["props"];
             e["type"] == "PipeWire:Interface:Node"
                 && props["media.class"] == "Video/Source"
+                && props["api.v4l2.path"] == "/dev/video60"
                 && (props["node.description"] == "GC2607 Virtual Camera"
                     || props["node.nick"] == "GC2607 Virtual Camera")
         })
-        .context("no GC2607 Video/Source; check WirePlumber")?;
-    if let Some(sizes) = stale_sizes(&camera["info"]["params"]["EnumFormat"], loopback) {
-        eprintln!(
-            "WARN  PipeWire lists {sizes}, loopback reports {}. Check negotiated size in --live.",
-            loopback.trim()
-        );
-    }
-    camera["id"].as_u64().context("missing PipeWire node id")
-}
-
-fn stale_sizes(formats: &Value, loopback: &str) -> Option<String> {
-    let (expected, _) = loopback.strip_prefix("YUYV:")?.split_once('@')?;
+        .context("no GC2607 Video/Source for /dev/video60; check WirePlumber")?;
+    let (w, h) = loopback
+        .trim()
+        .strip_prefix("YUYV:")
+        .and_then(|s| s.split_once('@'))
+        .and_then(|(size, _)| size.split_once('x'))
+        .context("expected a YUYV loopback format")?;
+    let (width, height) = (w.parse::<u32>()?, h.parse::<u32>()?);
+    let expected = format!("{width}x{height}");
     let mut sizes = Vec::new();
-    for mode in formats.as_array()?.iter().filter(|m| m["format"] == "YUY2") {
+    let formats = camera["info"]["params"]["EnumFormat"]
+        .as_array()
+        .context("missing PipeWire EnumFormat")?;
+    for mode in formats.iter().filter(|m| m["format"] == "YUY2") {
         let size = &mode["size"];
-        // Only compare discrete sizes. Don't guess the contents of a range.
-        let name = format!("{}x{}", size["width"].as_u64()?, size["height"].as_u64()?);
-        if name == expected {
-            return None;
-        }
-        if !sizes.contains(&name) {
-            sizes.push(name);
+        if let (Some(w), Some(h)) = (size["width"].as_u64(), size["height"].as_u64()) {
+            let name = format!("{w}x{h}");
+            if !sizes.contains(&name) {
+                sizes.push(name);
+            }
         }
     }
-    (!sizes.is_empty()).then(|| sizes.join(", "))
+    // Snapshot uses the advertised size. Unrestricted caps can succeed even
+    // when that exact request would fail with EINVAL before STREAMON.
+    ensure!(
+        sizes.contains(&expected),
+        "PipeWire advertises YUY2 {:?}, /dev/video60 requires {expected}. Close camera apps, then run `systemctl --user restart wireplumber` outside calls (audio may pause) and retry ./verify.sh",
+        sizes
+    );
+    let serial = camera["info"]["props"]["object.serial"]
+        .as_u64()
+        .context("missing PipeWire node serial")?;
+    Ok(format!(
+        "pipewiresrc target-object={serial} ! video/x-raw,format=YUY2,width={width},height={height},framerate=30/1"
+    ))
 }
 
 pub fn status(live: bool) -> Result<()> {
@@ -208,18 +225,14 @@ pub fn status(live: bool) -> Result<()> {
         raw > 0 && readable == 0,
         &format!("{readable} of {raw} IPU6 nodes readable by desktop user (expected 0)"),
     );
-    if !live {
-        check(
-            retry_node(|| node(&format), Duration::from_secs(2)).is_ok(),
-            "PipeWire GC2607 Video/Source",
-        );
-    }
     ensure!(!failed, "camera checks failed");
     if live {
-        println!("Opening camera via PipeWire (LED on); no frames will be saved");
         // A completed but slow or frozen test is not a transient node error.
         // Do not turn the webcam on a second time for such a result.
-        retry_node(|| node(&format).and_then(capture), Duration::from_secs(2))?.validate()?;
+        retry_node(|| node().and_then(capture), Duration::from_secs(2))?.validate()?;
+    } else {
+        retry_node(node, Duration::from_secs(2))?;
+        println!("OK    PipeWire GC2607 Video/Source matches /dev/video60 resolution");
     }
     Ok(())
 }
@@ -252,8 +265,9 @@ impl Measurement {
 }
 
 // Sample a sparse luma grid; never persist the pictures, even on a timeout.
-fn capture(id: u64) -> Result<Measurement> {
-    let pipe = Stream::new(&format!("pipewiresrc path={id} ! video/x-raw,format=YUY2"))?;
+fn capture(source: String) -> Result<Measurement> {
+    let pipe = Stream::new(&source)?;
+    println!("Opening camera via PipeWire (LED on); no frames will be saved");
     measure(&pipe, timing::Timing::open)
 }
 
@@ -368,15 +382,34 @@ mod tests {
     }
 
     #[test]
-    fn stale_pipewire_sizes_are_advisory() {
+    fn snapshot_needs_the_same_size_on_both_ends() {
         let mode = |w, h| serde_json::json!({"format": "YUY2", "size":{"width": w, "height": h}});
-        let small = mode(1280, 720);
-        let mut formats = Value::Array(vec![small.clone(), small]);
-        let expected = "YUYV:1920x1080@30\n";
-        assert_eq!(stale_sizes(&formats, expected).as_deref(), Some("1280x720"));
-        formats.as_array_mut().unwrap().push(mode(1920, 1080));
-        assert_eq!(stale_sizes(&formats, expected), None);
-        assert_eq!(stale_sizes(&Value::Null, expected), None);
+        let mut entries = [serde_json::json!({
+            "id": 50, "type": "PipeWire:Interface:Node",
+            "info": {
+                "props": {"media.class": "Video/Source", "node.nick": "GC2607 Virtual Camera",
+                          "api.v4l2.path": "/dev/video60", "object.serial": 115},
+                "params": {"EnumFormat": [mode(1280,720), mode(1280,720)]}
+            }
+        })];
+        let full = "YUYV:1920x1080@30\n";
+        let err = capture_source(&entries, full).unwrap_err().to_string();
+        assert!(
+            err.contains("1280x720")
+                && err.contains("1920x1080")
+                && err.contains("restart wireplumber")
+        );
+        let hd = capture_source(&entries, "YUYV:1280x720@30").unwrap();
+        assert!(hd.contains("width=1280,height=720"));
+        entries[0]["info"]["params"]["EnumFormat"] = serde_json::json!([mode(1920, 1080)]);
+        let src = capture_source(&entries, full).unwrap();
+        assert_eq!(
+            src,
+            "pipewiresrc target-object=115 ! video/x-raw,format=YUY2,width=1920,height=1080,framerate=30/1"
+        );
+        assert!(capture_source(&entries, "YUYV:1280x720@30").is_err());
+        entries[0]["info"]["props"]["api.v4l2.path"] = Value::from("/dev/video0");
+        assert!(capture_source(&entries, full).is_err());
     }
     #[test]
     fn live_target_rejects_slow_and_repeated_frames() {
