@@ -1,7 +1,8 @@
 # Huawei MateBook X Pro 2024 — GC2607 / Intel IPU6 on Ubuntu
 
 On-demand **GC2607 Virtual Camera** (`/dev/video60`) for PipeWire, browsers and
-V4L2 clients. The Rust service outputs **1920×1080 YUYV at 30 fps** by default.
+V4L2 clients. The Rust service targets **1920×1080 YUYV at 30 fps** by default. The mode
+reported by V4L2 is not a measurement of delivered frames.
 The desktop never needs access to the raw IPU6 capture nodes. No Python runtime,
 frame files, network service or permanent camera stream.
 
@@ -34,14 +35,40 @@ Readiness doesn't exercise the physical sensor. To test it explicitly:
 ```
 
 This turns on the LED and measures time to the first non-black frame, actual
-frame rate, distinct frames and the fraction of sampled luma at the black and
-white limits. It reads through PipeWire, keeping only samples and statistics
-in memory. It retries once if the node was just recreated. To compare versions,
+frame rate, median/p95 frame gaps, distinct frames and luma percentiles and
+clipping. It reads through PipeWire, keeping samples and statistics only in
+memory. It retries once on a connection or capture error. A completed run
+below **27 fps** (90% of target) or with fewer than **45/50** distinct luma
+grids fails the check without opening the camera again. This test result does
+not trigger an automatic rollback. To compare versions,
 run the same command before and after `upgrade`, with the same lighting, all
 other camera clients closed and the LED off before each run. The timing includes
 PipeWire startup, not the display's glass-to-glass latency. Actual quality and
 startup depend on the sensor, exposure, Intel tuning and the client; there is
 no claim of parity with the Windows processing stack.
+
+### Locating a slow stage
+
+- During `--live` the checker optionally listens for frame-start events on the
+  IPU6 CSI-2 receiver and samples GC2607 controls. These are independent,
+  read-only subdevice handles, not raw image access. Unavailable diagnostics
+  do not fail a capture. The **programmed** rate is pixel rate divided by
+  (1920 + HBLANK) × (1080 + VBLANK), not an observed FPS. The gain code is
+  in 1/64 units; the sensor rounds down to a supported gain step.
+- On disconnect, for runs of at least one second, the service logs the Intel
+  plugin rate (from its dequeue counter), successful live loopback writes and
+  mean time from sample pull to completed write. Black frames, startup and
+  idle grace are excluded. To see the latest records after closing clients:
+
+  ```sh
+  journalctl -b -u gc2607-virtual-camera -g 'capture stats:' -n 3 --no-pager
+  ```
+
+- Compare those rates with the actual PipeWire result. For example, ~30
+  receiver events/s but ~15 plugin frames/s points upstream of conversion.
+  If PipeWire lists only an older size, the warning refers to its cached
+  capabilities, not the negotiated live sample. If an app cannot discover
+  the new mode, try reopening it or signing out and back in when convenient.
 
 ## Picture settings
 
@@ -53,7 +80,7 @@ GC2607_VCAM_RESOLUTION=1080p
 GC2607_VCAM_ANTIBANDING=auto
 GC2607_VCAM_EV=0
 GC2607_VCAM_INPUT_RANGE=full
-GC2607_VCAM_BUFFERS=4
+GC2607_VCAM_BUFFERS=6
 GC2607_VCAM_IDLE_SEC=1
 ```
 
@@ -71,10 +98,13 @@ editing. A bad value fails startup rather than silently changing capture.
 - `INPUT_RANGE=full` matches the pinned `gc2607-uf.xml`. `limited` requests
   reduced range instead, and skips compressing it twice. Output is video
   range, declared Rec. 709. Check clipping under your lighting before tuning.
-- `BUFFERS` selects 3–6 HAL buffers; try the old `6` if capture is unstable.
-  The application queue is always limited to one newest frame.
+- `BUFFERS` selects 3–6 HAL buffers. The default `6` matches the Intel
+  plugin and the profile’s in-flight limit. Version 0.2.0 used `4`. A small
+  pool can starve camera requests while GStreamer holds a buffer. This is
+  separate from the one-frame appsink queue and the loopback ring.
 - `IDLE_SEC` (0–30) keeps the sensor warm briefly across reconnects. The
-  loopback is cleared immediately on stream-off. Set `0` for immediate stop.
+  loopback is cleared immediately on stream-off. During grace the service
+  drains samples without converting or publishing them. Set `0` to stop now.
 
 ## What changed
 

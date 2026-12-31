@@ -32,6 +32,8 @@ impl Stream {
         Self::new(&format!("{source} ! {INPUT}{scale}"))
     }
     pub fn new(description: &str) -> Result<Self> {
+        // Independent of the number of buffers in the driver's pool, never
+        // build a backlog of finished frames waiting for the converter.
         let pipeline = gst::parse::launch(&format!("{description} ! appsink name=frames max-buffers=1 drop=true sync=false enable-last-sample=false wait-on-eos=false"))?
             .downcast::<gst::Pipeline>().ok().context("not a pipeline")?;
         let sink = pipeline
@@ -97,6 +99,22 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backlog_is_limited_to_the_latest_frame() {
+        gst::init().unwrap();
+        let stream =
+            Stream::new("videotestsrc num-buffers=12 ! video/x-raw,width=32,height=32").unwrap();
+        stream.play().unwrap();
+        // wait-on-eos=false lets the finite source finish before the first pull.
+        let eos = stream
+            .bus
+            .timed_pop_filtered(gst::ClockTime::from_seconds(3), &[gst::MessageType::Eos]);
+        assert!(eos.is_some(), "source blocked on a full queue");
+        let sample = stream.pull(Duration::ZERO).unwrap().unwrap();
+        assert_eq!(sample.buffer().unwrap().offset(), 11);
+        assert!(stream.sink.is_eos());
+    }
+
     #[test]
     fn eos_is_a_failure_not_a_frozen_picture() {
         gst::init().unwrap();

@@ -1,3 +1,5 @@
+mod timing;
+
 use crate::{
     config::Config,
     frame,
@@ -75,6 +77,7 @@ impl Output for TestOutput {
 }
 
 pub fn selftest(mut cfg: Config) -> Result<()> {
+    println!("Synthetic self-test (videotestsrc, webcam stays off)");
     cfg.idle = Duration::ZERO;
     let stream = Stream::source(&cfg, "videotestsrc is-live=true pattern=white")?;
     let output = TestOutput {
@@ -105,9 +108,9 @@ fn command(name: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(data.stdout)?)
 }
 
-fn node() -> Result<u64> {
+fn node(loopback: &str) -> Result<u64> {
     let entries: Vec<Value> = serde_json::from_str(&command("pw-dump", &[])?)?;
-    entries
+    let camera = entries
         .iter()
         .find(|e| {
             let props = &e["info"]["props"];
@@ -116,8 +119,31 @@ fn node() -> Result<u64> {
                 && (props["node.description"] == "GC2607 Virtual Camera"
                     || props["node.nick"] == "GC2607 Virtual Camera")
         })
-        .and_then(|e| e["id"].as_u64())
-        .context("no GC2607 Video/Source; check WirePlumber")
+        .context("no GC2607 Video/Source; check WirePlumber")?;
+    if let Some(sizes) = stale_sizes(&camera["info"]["params"]["EnumFormat"], loopback) {
+        eprintln!(
+            "WARN  PipeWire lists {sizes}, loopback reports {}. Check negotiated size in --live.",
+            loopback.trim()
+        );
+    }
+    camera["id"].as_u64().context("missing PipeWire node id")
+}
+
+fn stale_sizes(formats: &Value, loopback: &str) -> Option<String> {
+    let (expected, _) = loopback.strip_prefix("YUYV:")?.split_once('@')?;
+    let mut sizes = Vec::new();
+    for mode in formats.as_array()?.iter().filter(|m| m["format"] == "YUY2") {
+        let size = &mode["size"];
+        // Only compare discrete sizes. Don't guess the contents of a range.
+        let name = format!("{}x{}", size["width"].as_u64()?, size["height"].as_u64()?);
+        if name == expected {
+            return None;
+        }
+        if !sizes.contains(&name) {
+            sizes.push(name);
+        }
+    }
+    (!sizes.is_empty()).then(|| sizes.join(", "))
 }
 
 pub fn status(live: bool) -> Result<()> {
@@ -184,14 +210,16 @@ pub fn status(live: bool) -> Result<()> {
     );
     if !live {
         check(
-            retry_node(node, Duration::from_secs(2)).is_ok(),
+            retry_node(|| node(&format), Duration::from_secs(2)).is_ok(),
             "PipeWire GC2607 Video/Source",
         );
     }
     ensure!(!failed, "camera checks failed");
     if live {
         println!("Opening camera via PipeWire (LED on); no frames will be saved");
-        retry_node(|| node().and_then(capture), Duration::from_secs(2))?;
+        // A completed but slow or frozen test is not a transient node error.
+        // Do not turn the webcam on a second time for such a result.
+        retry_node(|| node(&format).and_then(capture), Duration::from_secs(2))?.validate()?;
     }
     Ok(())
 }
@@ -204,12 +232,38 @@ fn retry_node<T>(mut attempt: impl FnMut() -> Result<T>, wait: Duration) -> Resu
     })
 }
 
+struct Measurement {
+    fps: f64,
+    distinct: usize,
+}
+impl Measurement {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.distinct > 10, "frozen picture");
+        ensure!(
+            self.fps >= 27.,
+            "below 27 fps (90% of the 30 fps target); check capture stats in the service journal"
+        );
+        ensure!(
+            self.distinct >= 45,
+            "too many repeated pictures (expected at least 45/50 distinct)"
+        );
+        Ok(())
+    }
+}
+
 // Sample a sparse luma grid; never persist the pictures, even on a timeout.
-fn capture(id: u64) -> Result<()> {
+fn capture(id: u64) -> Result<Measurement> {
     let pipe = Stream::new(&format!("pipewiresrc path={id} ! video/x-raw,format=YUY2"))?;
+    measure(&pipe, timing::Timing::open)
+}
+
+fn measure(pipe: &Stream, observe: impl Fn() -> timing::Timing) -> Result<Measurement> {
     let start = Instant::now();
     pipe.play()?;
     let mut first = None;
+    let mut previous = None;
+    let mut gaps = Vec::with_capacity(89);
+    let mut timing = None;
     let mut seen = HashSet::new();
     let mut count = 0;
     let mut levels = [0u64; 256];
@@ -217,6 +271,7 @@ fn capture(id: u64) -> Result<()> {
         let Some(sample) = pipe.pull(Duration::from_millis(250))? else {
             continue;
         };
+        let arrival = Instant::now();
         let info = VideoInfo::from_caps(sample.caps().context("missing caps")?)?;
         ensure!(info.format() == VideoFormat::Yuy2, "expected YUYV");
         let frame = VideoFrameRef::from_buffer_ref_readable(
@@ -241,8 +296,15 @@ fn capture(id: u64) -> Result<()> {
         if first.is_none() && non_black < 16 {
             continue;
         }
-        let first = *first.get_or_insert_with(Instant::now);
+        drop(frame);
+        drop(sample);
+        let first = *first.get_or_insert(arrival);
+        if let Some(last) = previous.replace(arrival) {
+            gaps.push(arrival - last);
+        }
         count += 1;
+        let timing = timing.get_or_insert_with(&observe);
+        timing.sample(count);
         if count > 40 {
             seen.insert(hash.finish());
             for (sum, n) in levels.iter_mut().zip(histogram) {
@@ -250,9 +312,21 @@ fn capture(id: u64) -> Result<()> {
             }
         }
         if count == 90 {
-            let fps = 89. / first.elapsed().as_secs_f64();
-            let total = levels.iter().sum::<u64>() as f64;
-            let pct = |part: &[u64]| 100. * part.iter().sum::<u64>() as f64 / total;
+            let fps = gaps.len() as f64 / (arrival - first).as_secs_f64();
+            gaps.sort_unstable();
+            let total = levels.iter().sum::<u64>();
+            let pct = |part: &[u64]| 100. * part.iter().sum::<u64>() as f64 / total as f64;
+            let luma = |p: u64| {
+                let mut sum = 0;
+                levels
+                    .iter()
+                    .position(|&n| {
+                        sum += n;
+                        sum * 100 >= p * total
+                    })
+                    .unwrap_or(255)
+            };
+            let gap_ms = |p: usize| gaps[(p * gaps.len()).div_ceil(100) - 1].as_secs_f64() * 1000.;
             println!(
                 "{}x{}: first non-black {} ms, {:.1} fps, {}/50 distinct; Y≤16 {:.1}%, Y≥235 {:.1}%",
                 info.width(),
@@ -263,8 +337,19 @@ fn capture(id: u64) -> Result<()> {
                 pct(&levels[..17]),
                 pct(&levels[235..])
             );
-            ensure!(seen.len() > 10, "frozen picture");
-            return Ok(());
+            println!(
+                "PipeWire frame gaps: median {:.1} ms, p95 {:.1} ms; Y p10/50/90: {}/{}/{}",
+                gap_ms(50),
+                gap_ms(95),
+                luma(10),
+                luma(50),
+                luma(90)
+            );
+            timing.report();
+            return Ok(Measurement {
+                fps,
+                distinct: seen.len(),
+            });
         }
     }
     bail!("live capture timeout: black or stalled stream ({count} frames)")
@@ -273,6 +358,33 @@ fn capture(id: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn measurement_reads_a_moving_test_pattern_without_hardware() {
+        gst::init().unwrap();
+        let pipe = Stream::new("videotestsrc is-live=true pattern=snow ! video/x-raw,format=YUY2,width=160,height=120,framerate=90/1").unwrap();
+        let result = measure(&pipe, timing::Timing::default).unwrap();
+        assert_eq!(result.distinct, 50);
+        assert!(result.fps.is_finite());
+    }
+
+    #[test]
+    fn stale_pipewire_sizes_are_advisory() {
+        let mode = |w, h| serde_json::json!({"format": "YUY2", "size":{"width": w, "height": h}});
+        let small = mode(1280, 720);
+        let mut formats = Value::Array(vec![small.clone(), small]);
+        let expected = "YUYV:1920x1080@30\n";
+        assert_eq!(stale_sizes(&formats, expected).as_deref(), Some("1280x720"));
+        formats.as_array_mut().unwrap().push(mode(1920, 1080));
+        assert_eq!(stale_sizes(&formats, expected), None);
+        assert_eq!(stale_sizes(&Value::Null, expected), None);
+    }
+    #[test]
+    fn live_target_rejects_slow_and_repeated_frames() {
+        let check = |fps, distinct| Measurement { fps, distinct }.validate();
+        assert!(check(14.8, 50).is_err());
+        assert!(check(30., 25).is_err());
+        assert!(check(29.9, 50).is_ok());
+    }
     #[test]
     fn pipewire_retry_includes_lookup() {
         let mut attempts = 0;

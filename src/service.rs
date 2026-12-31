@@ -54,6 +54,64 @@ impl Demand {
     }
 }
 
+struct Frame<'a> {
+    bytes: &'a [u8],
+    offset: u64,
+    pulled: Instant,
+}
+
+// Same time window for the plugin and writer. icamerasrc's gst_camerasrc_fill
+// sets OFFSET to the HAL dequeue counter, NOT the sensor's frame sequence.
+// If appsink discarded an old sample, this counter advances by more than one.
+#[derive(Default)]
+struct Delivery {
+    first: Option<(Instant, u64)>,
+    offset: u64,
+    elapsed: Duration,
+    processing: Duration,
+    writes: u64,
+}
+impl Delivery {
+    fn sent(&mut self, frame: &Frame<'_>, now: Instant) {
+        let (start, _) = *self.first.get_or_insert((now, frame.offset));
+        self.elapsed = now - start;
+        self.offset = frame.offset;
+        self.processing += now - frame.pulled;
+        self.writes += 1;
+    }
+
+    fn rates(&self) -> Option<(Option<f64>, f64)> {
+        let (_, offset) = self.first?;
+        if self.elapsed.is_zero() {
+            return None;
+        }
+        let seconds = self.elapsed.as_secs_f64();
+        let intervals = self.writes - 1;
+        let source = self
+            .offset
+            .checked_sub(offset)
+            .filter(|&n| self.offset != u64::MAX && n >= intervals)
+            .map(|n| n as f64 / seconds);
+        Some((source, intervals as f64 / seconds))
+    }
+
+    fn finish(&mut self, buffers: u32) {
+        let run = std::mem::take(self);
+        // Very short sessions (including the synthetic self-test) do not
+        // have a useful steady rate.
+        if run.elapsed >= Duration::from_secs(1)
+            && let Some((input, output)) = run.rates()
+        {
+            let source = input.map_or_else(|| "n/a".into(), |fps| format!("{fps:.1} fps"));
+            eprintln!(
+                "capture stats: buffers={buffers}, icamerasrc={source}, loopback={output:.1} fps ({} frames), pull-to-write mean {:.2} ms",
+                run.writes,
+                run.processing.as_secs_f64() * 1000. / run.writes as f64
+            );
+        }
+    }
+}
+
 struct Session {
     started: Instant,
     last: Option<Instant>,
@@ -67,18 +125,34 @@ impl Session {
             frames: 0,
         }
     }
-    fn frame<'a>(&mut self, stream: &Stream, conv: &'a mut Converter) -> Result<Option<&'a [u8]>> {
+    fn frame<'a>(
+        &mut self,
+        stream: &Stream,
+        conv: &'a mut Converter,
+        busy: bool,
+    ) -> Result<Option<Frame<'a>>> {
         if let Some(sample) = stream.pull(FRAME)? {
-            let bytes = conv.convert(sample.buffer().context("empty NV12 sample")?)?;
-            if self.last.is_none() {
+            let pulled = Instant::now();
+            let first = self.last.replace(pulled).is_none();
+            self.frames += 1;
+            if !busy {
+                // Keep HAL requests moving during idle grace, but return the
+                // sample without converting an image nobody will receive.
+                return Ok(None);
+            }
+            let buffer = sample.buffer().context("empty NV12 sample")?;
+            let bytes = conv.convert(buffer)?;
+            if first {
                 eprintln!(
                     "first camera frame in {} ms",
                     self.started.elapsed().as_millis()
                 );
             }
-            self.last = Some(Instant::now());
-            self.frames += 1;
-            Ok(Some(bytes))
+            Ok(Some(Frame {
+                bytes,
+                offset: buffer.offset(),
+                pulled,
+            }))
         } else {
             let stalled = match self.last {
                 Some(last) => last.elapsed() >= Duration::from_secs(2),
@@ -97,8 +171,8 @@ pub fn serve(cfg: &Config, device: Loopback) -> Result<()> {
     device.send(&black)?;
     device.announce()?;
     eprintln!(
-        "{} ready: {}x{} YUYV 30 fps, {:?}, sensor off",
-        cfg.device, cfg.width, cfg.height, cfg.profile
+        "{} ready: {}x{} YUYV, target 30 fps, {:?}, {} HAL buffers, sensor off",
+        cfg.device, cfg.width, cfg.height, cfg.profile, cfg.buffers
     );
     sd_notify::notify(false, &[NotifyState::Ready])?;
     run(cfg, &stream, &device, &black)
@@ -108,6 +182,7 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
     let mut conv = Converter::new(cfg)?;
     let mut demand = Demand::new(Instant::now());
     let mut active: Option<Session> = None;
+    let mut delivery = Delivery::default();
     let mut heartbeat = Instant::now();
     let mut pending = None;
     let clear = || -> Result<()> {
@@ -130,6 +205,7 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
         match event {
             Wake::Quit => {
                 clear()?;
+                delivery.finish(cfg.buffers);
                 return stream.stop();
             }
             Wake::Client(busy) => {
@@ -137,6 +213,7 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
                     // v4l2loopback can replace an unread OFF with ON in its
                     // one-slot event queue. Treat consecutive ONs as a reopen.
                     clear()?;
+                    delivery.finish(cfg.buffers);
                     if busy && cfg.idle.is_zero() && active.take().is_some() {
                         stream.stop()?;
                     }
@@ -159,7 +236,7 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
             continue;
         }
         let next = if let Some(session) = active.as_mut() {
-            session.frame(stream, &mut conv)
+            session.frame(stream, &mut conv, demand.busy)
         } else {
             eprintln!("capture requested; starting sensor");
             active = Some(Session::new());
@@ -173,7 +250,10 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
             // A reader can go away while pull() or conversion is running.
             // In that case discard this frame before handling the transition.
             Ok(Some(frame)) if demand.busy => match out.wait(Duration::ZERO)? {
-                Wake::Tick => out.send(frame)?,
+                Wake::Tick => {
+                    out.send(frame.bytes)?;
+                    delivery.sent(&frame, Instant::now());
+                }
                 event => pending = Some(event),
             },
             Ok(None) if demand.busy && active.as_ref().is_some_and(|s| s.last.is_none()) => {
@@ -186,6 +266,7 @@ pub fn run(cfg: &Config, stream: &Stream, out: &impl Output, black: &[u8]) -> Re
                     RETRY.as_secs()
                 );
                 clear()?;
+                delivery.finish(cfg.buffers);
                 stream.stop()?;
                 active = None;
                 demand.retry_at = Instant::now() + RETRY;
@@ -239,6 +320,49 @@ fn log_raw_holders() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delivery_counts_only_intervals_between_published_frames() {
+        let start = Instant::now();
+        let mut run = Delivery::default();
+        let send = |run: &mut Delivery, seconds, offset| {
+            let now = start + Duration::from_secs(seconds);
+            run.sent(
+                &Frame {
+                    bytes: &[],
+                    offset,
+                    pulled: now - Duration::from_millis(3),
+                },
+                now,
+            );
+        };
+        send(&mut run, 1, 10);
+        assert_eq!(run.rates(), None);
+        send(&mut run, 2, 40);
+        assert_eq!(run.rates(), Some((Some(30.), 1.)));
+        assert_eq!(run.processing, Duration::from_millis(6));
+        run.finish(6);
+        assert_eq!(run.rates(), None);
+        send(&mut run, 12, u64::MAX);
+        send(&mut run, 13, u64::MAX);
+        assert_eq!(run.rates(), Some((None, 1.)));
+    }
+
+    #[test]
+    fn grace_drains_without_converting() {
+        gst::init().unwrap();
+        // Too small to convert at either output resolution.
+        let stream =
+            Stream::new("videotestsrc num-buffers=1 ! video/x-raw,format=NV12,width=32,height=32")
+                .unwrap();
+        let mut conv = Converter::new(&Config::load().unwrap()).unwrap();
+        stream.play().unwrap();
+        let mut session = Session::new();
+        while session.frames == 0 {
+            assert!(session.frame(&stream, &mut conv, false).unwrap().is_none());
+        }
+        assert!(session.last.is_some());
+    }
+
     #[test]
     fn client_disappears_during_pull() {
         use std::cell::Cell;

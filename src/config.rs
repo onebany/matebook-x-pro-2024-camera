@@ -53,7 +53,10 @@ impl Config {
         );
         let ev = value("EV", "0").parse().context("EV")?;
         ensure!((-3..=3).contains(&ev), "EV must be in -3..3");
-        let buffers = value("BUFFERS", "4").parse().context("BUFFERS")?;
+        // icamerasrc returns a buffer to CamHAL on final release. Leave room
+        // for its per-frame requests (gc2607-uf: maxRequestsInflight=6);
+        // this pool is NOT the queue of completed frames at appsink.
+        let buffers = value("BUFFERS", "6").parse().context("BUFFERS")?;
         ensure!((3..=6).contains(&buffers), "BUFFERS must be in 3..6");
         Ok(Self {
             device: value("DEVICE", "/dev/video60"),
@@ -79,10 +82,10 @@ mod tests {
     #[test]
     fn config_is_bounded() {
         let config = |name, value: &str| Config::read(|k| (name == k).then(|| value.into()));
-        assert_eq!(
-            Config::read(|_| None).unwrap().frame_size(),
-            1920 * 1080 * 2
-        );
+        let default = Config::read(|_| None).unwrap();
+        assert_eq!(default.frame_size(), 1920 * 1080 * 2);
+        assert_eq!(default.buffers, 6);
+        assert_eq!(config("BUFFERS", "4").unwrap().buffers, 4);
         assert_eq!(
             config("RESOLUTION", "720p").unwrap().frame_size(),
             1280 * 720 * 2
