@@ -15,8 +15,17 @@ if [ "$(id -u)" = 0 ]; then
 else
     build() { "$@"; }
 fi
-if ! build cargo -V >/dev/null 2>&1 || ! command -v gst-inspect-1.0 >/dev/null || ! gst-inspect-1.0 videotestsrc >/dev/null 2>&1 || ! pkg-config --exists 'gstreamer-app-1.0 >= 1.22' gstreamer-video-1.0; then
-    sudo apt-get install -y cargo rustc build-essential pkg-config gstreamer1.0-tools gstreamer1.0-plugins-base libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+# Don't replace a working rustup installation when only GStreamer is missing.
+if ! build cargo -V >/dev/null 2>&1 || ! build rustc -V >/dev/null 2>&1; then
+    sudo apt-get install -y --no-install-recommends cargo rustc
+fi
+rust_version=$(build rustc -V | cut -d' ' -f2)
+if ! dpkg --compare-versions "$rust_version" ge 1.94; then
+    echo "Rust 1.94+ required (found $rust_version). Install a current toolchain via https://rustup.rs/ and rerun ./install.sh as your user." >&2
+    exit 1
+fi
+if ! command -v cc >/dev/null || ! gst-inspect-1.0 videotestsrc >/dev/null 2>&1 || ! pkg-config --exists 'gstreamer-app-1.0 >= 1.22' gstreamer-video-1.0; then
+    sudo apt-get install -y --no-install-recommends build-essential pkg-config gstreamer1.0-tools gstreamer1.0-plugins-base libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 fi
 build cargo build --release --locked --target-dir target
 if [ "${1:-}" != rollback ]; then
