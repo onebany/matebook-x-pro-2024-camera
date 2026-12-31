@@ -18,7 +18,11 @@ first and check `rustc --version` in the terminal used for installation.
 
 Without arguments `./install.sh` installs packages, fetches pinned sources, builds DKMS
 and the HAL, installs the firmware and configures the service. This is a system
-change, not a routine software update. The first start may fail until reboot.
+change, not a routine software update. If IPU6 or GC2607 is not detected on a
+first install, the installer enables the service for the next boot instead of
+starting it immediately. **Reboot and run `./verify.sh`** to check the hardware.
+Updates and rollbacks still require a running writer before reporting success.
+
 Stages can also be requested separately: `packages sources dkms firmware hal
 service`. The upstream stack installs in `/usr/local/src/matebook-camera` and
 `/opt/gc2607-ipu6`. `service` also updates system configuration; unlike

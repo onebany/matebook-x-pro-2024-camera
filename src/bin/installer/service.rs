@@ -113,6 +113,7 @@ fn finish(state: &Path) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Start {
     Install,
+    FirstInstall,
     Update,
     Restore,
 }
@@ -189,6 +190,11 @@ fn switch(
         Ok(Some(Pair::read(paths)?))
     };
     let old = existing()?;
+    let kind = if kind == Start::Install && old.is_none() && !active()? {
+        Start::FirstInstall
+    } else {
+        kind
+    };
     if kind == Start::Update {
         ensure!(
             active()?,
@@ -300,8 +306,21 @@ fn running() -> Result<bool> {
 fn restart(kind: Start) -> Result<()> {
     use std::time::{Duration, Instant};
     exec("systemctl", &["daemon-reload"])?;
-    if kind == Start::Install {
+    if matches!(kind, Start::FirstInstall | Start::Install) {
         exec("systemctl", &["enable", UNIT])?;
+        // New DKMS drivers and firmware in the initramfs take effect at boot.
+        // An early CamHAL probe can fail and exhaust the unit's start limit.
+        // Never skip the readiness check for a replacement or a rollback.
+        if kind == Start::FirstInstall
+            && (!Path::new("/dev/ipu-psys0").try_exists()?
+                || !Path::new("/sys/bus/i2c/drivers/gc2607/i2c-GCTI2607:00").try_exists()?)
+        {
+            exec("systemctl", &["is-enabled", "--quiet", UNIT])?;
+            println!(
+                "IPU6 or GC2607 not detected. Service enabled for next boot, not started. Reboot and run ./verify.sh to check the hardware."
+            );
+            return Ok(());
+        }
     }
     if kind == Start::Restore {
         exec("systemctl", &["reset-failed", UNIT])?;
@@ -356,9 +375,7 @@ pub fn install(stage: &str, prefix: &str) -> Result<()> {
         "service" => {
             system_config()?;
             fs::create_dir_all("/usr/local/bin")?;
-            println!(
-                "Reboot once after installing firmware or DKMS, even if the first start fails."
-            );
+            println!("After installing firmware or DKMS, reboot once before verification.");
             Start::Install
         }
         "rollback" => Start::Restore,
@@ -385,6 +402,38 @@ mod tests {
         let file = dir.path().join("file");
         fs::write(&file, []).unwrap();
         assert!(raw_nodes(&file).is_err());
+    }
+    #[test]
+    fn only_a_new_inactive_install_may_wait_for_boot() {
+        for (installed, active, requested, expected) in [
+            (false, false, Start::Install, Start::FirstInstall),
+            (false, true, Start::Install, Start::Install),
+            (true, false, Start::Install, Start::Install),
+            (true, true, Start::Update, Start::Update),
+            (false, false, Start::Restore, Start::Restore),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::together(dir.path());
+            if installed {
+                example(1).write(&paths).unwrap();
+            }
+            let called = Cell::new(None);
+            switch(
+                &paths,
+                dir.path(),
+                &example(2),
+                requested,
+                || Ok(active),
+                |kind| {
+                    called.set(Some(kind));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(called.get(), Some(expected));
+            assert_eq!(Pair::read(&paths).unwrap(), example(2));
+            assert!(!dir.path().join("pending").exists());
+        }
     }
     #[test]
     fn recovery_after_first_rename() {
